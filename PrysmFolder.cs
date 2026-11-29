@@ -305,7 +305,7 @@ static class Settings
 static class Updater
 {
     public const string Repo = "Peteboii/Prysm-Folder";
-    public static readonly Version Current = new Version(1, 3, 2);
+    public static readonly Version Current = new Version(1, 3, 3);
     public static string CurrentText { get { return Current.ToString(3); } }
 
     public class Release { public Version Version; public string ExeUrl; }
@@ -467,8 +467,12 @@ class Toast : Form
         var t = new System.Windows.Forms.Timer { Interval = 15 };
         t.Tick += (o, a) =>
         {
-            double ms = clock.Elapsed.TotalMilliseconds;
             if (IsDisposed) { t.Dispose(); return; }
+            // while the pointer is on it, it stays (so there's time to read it)
+            bool over = Bounds.Contains(Cursor.Position);
+            if (over && clock.IsRunning && clock.ElapsedMilliseconds > 200) clock.Stop();
+            else if (!over && !clock.IsRunning) clock.Start();
+            double ms = clock.Elapsed.TotalMilliseconds;
             Opacity = !Settings.Animations ? (ms < 6000 ? 1 : 0) : ms < 200 ? ms / 200 : ms < 6000 ? 1 : Math.Max(0, 1 - (ms - 6000) / 400);
             if (ms > 6400) { t.Dispose(); Close(); }
         };
@@ -969,7 +973,7 @@ class FolderForm : Form, IGlassHost, IDecoHost
         gearBtn.Click += (s, e) => ShowSettings();
         Controls.Add(gearBtn);
 
-        hoverTimer.Tick += (s, e) => CheckPointerLeft();
+        hoverTimer.Tick += (s, e) => { CheckPointerLeft(); if (++fileChecks % 10 == 0) PickUpOutsideChanges(); };
         hoverTimer.Start();
         slideTimer.Tick += (s, e) => SlideTick();
 
@@ -1131,6 +1135,23 @@ class FolderForm : Form, IGlassHost, IDecoHost
     static string[] ConfigLines(string file)
     {
         return ReadFolderFileConfig(file).Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    // About twice a second: if something else added to this folder's file while it's open (files
+    // dropped on its Desktop icon, another window), show them now instead of only on the next open.
+    int fileChecks;
+    void PickUpOutsideChanges()
+    {
+        if (filePath == null || busy || dragTile != null || IsDisposed || titleBox.Focused) return;
+        try
+        {
+            if (!File.Exists(filePath) || File.GetLastWriteTimeUtc(filePath) == loadedStamp) return;
+            int before = items.Count;
+            MergeChangesFromFile();
+            loadedStamp = File.GetLastWriteTimeUtc(filePath);
+            if (items.Count != before) { Interacted = true; Rebuild(); }   // something new arrived: stay open to show it
+        }
+        catch { }
     }
 
     void MergeChangesFromFile()
@@ -2899,10 +2920,12 @@ class PrismMenu : PrismPopup
         if (e.KeyCode == Keys.Escape) Close();
         else if (e.KeyCode == Keys.Down || e.KeyCode == Keys.Up)
         {
-            int n = entries.Count, i = hot;
+            // nothing highlighted yet: Down starts at the first row, Up at the last
+            int n = entries.Count, i = hot >= 0 ? hot : (e.KeyCode == Keys.Down ? -1 : n);
+            if (n == 0) return;
             for (int k = 0; k < n; k++)
             {
-                i = (i + (e.KeyCode == Keys.Down ? 1 : -1) + n) % n;
+                i = ((i + (e.KeyCode == Keys.Down ? 1 : -1)) % n + n) % n;
                 if (!entries[i].Separator) break;
             }
             SetHot(i);
@@ -3727,6 +3750,7 @@ static class HoverWatcher
     }
 
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, IntPtr min, IntPtr max);
     [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
@@ -3894,12 +3918,37 @@ static class HoverWatcher
             Point pressAt = Point.Empty;
             string pressedOn = null;
             Application.AddMessageFilter(new InteractionFilter());
+            // Hands memory back to Windows while no folder is open (it comes back in a blink on the
+            // next open), so the helper sits light in Task Manager all day.
+            var trim = new System.Windows.Forms.Timer { Interval = 20 * 1000 };
+            DateTime lastOpenSeen = DateTime.Now;
+            bool trimmed = false;
+            trim.Tick += (s, e) =>
+            {
+                if (open.Count > 0 || Application.OpenForms.Count > 0) { lastOpenSeen = DateTime.Now; trimmed = false; return; }
+                if (trimmed || (DateTime.Now - lastOpenSeen).TotalSeconds < 30) return;
+                trimmed = true;
+                try
+                {
+                    GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                    SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, (IntPtr)(-1), (IntPtr)(-1));
+                }
+                catch { }
+            };
+            trim.Start();
+            Point lastP = new Point(int.MinValue, 0);
+            bool lastRight = false;
             var timer = new System.Windows.Forms.Timer { Interval = 25 };
             timer.Tick += (s, e) =>
             {
                 if (++idleChecks % 80 == 0 && !Installer.IsInstalled) { Log("not installed any more: stopping"); Application.Exit(); return; }
                 Point p = Cursor.Position;
                 bool left = GetAsyncKeyState(0x01) < 0, right = GetAsyncKeyState(0x02) < 0;
+                // Nothing moved and no button changed: the answer can't have changed either, so don't
+                // ask Explorer again. (While dragging, keep checking: spring-open counts the pause.)
+                bool same = p == lastP && left == wasDown && right == lastRight && !left;
+                lastP = p; lastRight = right;
+                if (same) return;
                 IntPtr lv = right ? IntPtr.Zero : DesktopIconsAt(p);
 
                 if (left && !wasDown)
@@ -5363,6 +5412,32 @@ static class Program
                 sb.AppendLine("after 3 opens:  " + counts());
                 for (int i = 0; i < 40; i++) openClose();
                 sb.AppendLine("after 43 opens: " + counts());
+            }
+            catch (Exception ex) { sb.AppendLine("ERROR " + ex); }
+            File.WriteAllText(args[2], sb.ToString());
+            return;
+        }
+        if (arg == "--livetest" && args.Length > 2)
+        {
+            // Self-test: a folder is open (off screen); something else adds an app to its file (like a
+            // drop on its Desktop icon). Does the open window show it without reopening?
+            var sb = new StringBuilder();
+            try
+            {
+                string file = Path.GetFullPath(args[1]);
+                FolderForm.WriteFolderFile(file, FolderForm.RenderPreview(new List<Item>(), 256),
+                    "item=C:\\Windows\\explorer.exe|File Explorer\r\nitem=C:\\Windows\\System32\\calc.exe|Calculator\r\n");
+                var f = new FolderForm("livetest", file) { OpenAt = new Point(-30000, -30000) };
+                f.Show();
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 500) { Application.DoEvents(); Thread.Sleep(5); }
+                int before = f.PromoItems.Count;
+                using (var other = new FolderForm("livetest-other", file)) other.AddDropped(new[] { @"C:\Windows\System32\notepad.exe" });
+                sw.Restart();
+                while (sw.ElapsedMilliseconds < 1500 && f.PromoItems.Count == before) { Application.DoEvents(); Thread.Sleep(5); }
+                sb.AppendLine("items before: " + before + ", after: " + f.PromoItems.Count + ", tiles shown: " + (f.PromoTileCount - 1) +
+                              (f.PromoItems.Count > before ? "  (picked up after " + sw.ElapsedMilliseconds + " ms)" : "  (NOT picked up)"));
+                f.Close();
             }
             catch (Exception ex) { sb.AppendLine("ERROR " + ex); }
             File.WriteAllText(args[2], sb.ToString());
